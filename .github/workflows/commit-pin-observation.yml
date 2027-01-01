@@ -1,0 +1,37 @@
+name: Commit pin observation
+
+# Records what happens when the Gate action is pinned by commit instead of by
+# tag. It is kept apart from the other checks so that a refusal here cannot
+# stop them.
+
+"on":
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  gate-action-commit:
+    name: Gate action pinned by commit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Run Bewahra Gate
+        uses: bewahra/gate@109f6bf27d82a0db5f5bd44ae637f86fa097ec3075e1df15e5145a5c6a50a0ca # v0.1.0
+        with:
+          event-path: ${{ github.event_path }}
+          repository-path: ${{ github.workspace }}
+          gate-api-origin: ${{ vars.BEWAHRA_GATE_API_ORIGIN }}
+          oidc-audience: ${{ vars.BEWAHRA_GATE_OIDC_AUDIENCE || 'bewahra-gate' }}
+          git-fetch-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-api-origin: ${{ github.api_url }}
+          dashboard-origin: ${{ vars.BEWAHRA_DASHBOARD_ORIGIN }}
+          feedback-mode: optional
