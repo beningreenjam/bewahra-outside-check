@@ -1,0 +1,47 @@
+name: Candidate action check
+
+# Runs a candidate copy of the Gate action, kept in this repository under
+# candidate-action/, against the published v0.1.0 binaries. It checks a fix to
+# the action before a release carries it.
+
+on:
+  push:
+    branches:
+      - candidate-action
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    name: "Candidate action on ${{ matrix.runner }}"
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - windows-2022
+          - windows-11-arm
+          - ubuntu-22.04
+          - macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Report whether unzip is present
+        shell: bash
+        run: command -v unzip || echo "unzip: not found"
+
+      - name: Run the candidate Gate action
+        uses: ./candidate-action
+        with:
+          event-path: ${{ github.event_path }}
+          repository-path: ${{ github.workspace }}
+          gate-version: v0.1.0
+          git-fetch-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-api-origin: ${{ github.api_url }}
+          feedback-mode: optional
