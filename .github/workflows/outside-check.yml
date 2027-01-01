@@ -1,0 +1,390 @@
+name: Outside check
+
+# Installs the published command-line tool with the documented commands and
+# runs the Gate action by version tag. It uses no secret other than the token
+# GitHub gives every run, which reaches this repository only.
+
+"on":
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell-installer-runner:
+    name: Shell installer (${{ matrix.tag }}, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v0.1.0-rc.4, v0.1.0]
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Show the machine before installing
+        shell: bash
+        run: |
+          uname -a
+          echo "HOME=$HOME"
+          echo "CARGO_HOME=${CARGO_HOME:-<unset>}"
+          echo "PATH=$PATH"
+          printf 'bewahra before installing: '
+          command -v bewahra || echo "absent"
+          touch "$RUNNER_TEMP/before-install"
+          sleep 1
+
+      - name: Install with the documented command
+        shell: bash
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bewahra/gate/releases/download/${{ matrix.tag }}/bewahra-installer.sh | sh
+
+      - name: Run the installed tool
+        shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          command -v bewahra
+          printed="$(bewahra --version)"
+          echo "$printed"
+          if [ "${printed##* }" != "${TAG#v}" ]; then
+            echo "Expected version ${TAG#v}."
+            exit 1
+          fi
+          for arguments in "" "."; do
+            echo "::group::bewahra $arguments"
+            set +e
+            # shellcheck disable=SC2086
+            bewahra $arguments
+            code=$?
+            set -e
+            echo "::endgroup::"
+            echo "bewahra $arguments exit code: $code"
+            case "$code" in
+              0 | 3 | 4) ;;
+              *) exit 1 ;;
+            esac
+          done
+
+      - name: Record which files the installer wrote
+        if: always()
+        shell: bash
+        run: |
+          find "$HOME" -maxdepth 4 -type f -newer "$RUNNER_TEMP/before-install" \
+            -not -path "$HOME/work/*" -not -path "$HOME/runners/*" -not -path "$HOME/actions-runner/*" \
+            -not -path "$HOME/Library/*" 2>/dev/null | sort || true
+
+      - name: "Observation: find bewahra from a login shell with a scrubbed environment"
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          # The image had Rust installed before the installer ran, so this says
+          # little about a customer's machine. The container jobs decide.
+          env -i HOME="$HOME" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            bash -lc 'command -v bewahra && bewahra --version'
+          if command -v zsh >/dev/null 2>&1; then
+            env -i HOME="$HOME" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              zsh -lc 'command -v bewahra && bewahra --version'
+          fi
+
+  shell-installer-container:
+    name: Shell installer in ${{ matrix.image }} (${{ matrix.tools }} tools, ${{ matrix.tag }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:26.04", "debian:13-slim"]
+        tools: [documented, needed, fetch-only]
+        tag: [v0.1.0-rc.4, v0.1.0]
+        include:
+          - tools: documented
+            packages: curl ca-certificates tar unzip
+          - tools: needed
+            packages: curl ca-certificates tar xz-utils
+          - tools: fetch-only
+            packages: curl ca-certificates
+    steps:
+      - name: Show the image before anything is added
+        shell: bash
+        run: |
+          cat /etc/os-release
+          echo "HOME=$HOME"
+          echo "CARGO_HOME=${CARGO_HOME:-<unset>}"
+          echo "PATH=$PATH"
+          echo "GITHUB_PATH=${GITHUB_PATH:-<unset>}"
+          for tool in curl wget tar xz unzip uname mktemp chmod mkdir rm grep cat head tail base64; do
+            printf '%s: ' "$tool"
+            command -v "$tool" || echo "absent"
+          done
+          ls -la "$HOME"
+
+      - name: Add tools (${{ matrix.packages }})
+        shell: bash
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${{ matrix.packages }}
+          for tool in curl wget tar xz unzip; do
+            printf '%s: ' "$tool"
+            command -v "$tool" || echo "absent"
+          done
+          touch /tmp/before-install
+          sleep 1
+
+      - name: Install with the documented command
+        id: install
+        continue-on-error: ${{ matrix.tools != 'needed' }}
+        shell: bash
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bewahra/gate/releases/download/${{ matrix.tag }}/bewahra-installer.sh | sh
+
+      - name: Record the installer's outcome
+        if: always()
+        shell: bash
+        run: |
+          echo "Installer outcome with ${{ matrix.tools }} tools: ${{ steps.install.outcome }}"
+
+      - name: Find bewahra from a login shell with a scrubbed environment
+        if: steps.install.outcome == 'success'
+        shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          printed="$(env -i HOME="$HOME" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            bash -lc 'command -v bewahra && bewahra --version')"
+          echo "$printed"
+          version_line="$(printf '%s\n' "$printed" | tail -n 1)"
+          if [ "${version_line##* }" != "${TAG#v}" ]; then
+            echo "Expected version ${TAG#v}."
+            exit 1
+          fi
+
+      - name: "Observation: find bewahra from an interactive shell that is not a login shell"
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          env -i HOME="$HOME" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            bash -ic 'command -v bewahra && bewahra --version'
+
+      - name: Record which files the installer wrote
+        if: always()
+        shell: bash
+        run: |
+          find "$HOME" -maxdepth 5 -type f -newer /tmp/before-install 2>/dev/null | sort || true
+          for file in .profile .bashrc .bash_profile .bash_login .zshrc .zshenv .config/fish/conf.d/bewahra.env.fish; do
+            if [ -f "$HOME/$file" ]; then
+              echo "::group::$HOME/$file"
+              cat "$HOME/$file"
+              echo "::endgroup::"
+            fi
+          done
+
+  powershell-installer:
+    name: PowerShell installer (${{ matrix.tag }}, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.observation == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v0.1.0-rc.4, v0.1.0]
+        runner: [windows-2022]
+        include:
+          - tag: v0.1.0-rc.4
+            runner: windows-11-arm
+            observation: true
+          - tag: v0.1.0
+            runner: windows-11-arm
+            observation: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Show the machine before installing
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          Write-Output "CARGO_HOME=$env:CARGO_HOME"
+          Write-Output "User PATH before: $([Environment]::GetEnvironmentVariable('Path', 'User'))"
+          $existing = Get-Command bewahra -ErrorAction SilentlyContinue
+          if ($existing) { Write-Output "bewahra before installing: $($existing.Source)" } else { Write-Output "bewahra before installing: absent" }
+
+      - name: Install with the documented command
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -c "irm https://github.com/bewahra/gate/releases/download/${{ matrix.tag }}/bewahra-installer.ps1 | iex"
+
+      - name: Run the installed tool
+        shell: powershell
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          Write-Output (Get-Command bewahra).Source
+          $printed = bewahra --version
+          Write-Output $printed
+          $expected = $env:TAG.Substring(1)
+          if (($printed -split ' ')[-1] -ne $expected) { throw "Expected version $expected." }
+          bewahra
+          $withoutPath = $LASTEXITCODE
+          Write-Output "bewahra exit code: $withoutPath"
+          bewahra .
+          $withDot = $LASTEXITCODE
+          Write-Output "bewahra . exit code: $withDot"
+          if ((0, 3, 4) -notcontains $withoutPath) { exit 1 }
+          if ((0, 3, 4) -notcontains $withDot) { exit 1 }
+          exit 0
+
+      - name: "Observation: find bewahra using only the PATH a new session would get"
+        if: always()
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          Write-Output "User PATH after: $user"
+          $env:Path = "$machine;$user"
+          Write-Output (Get-Command bewahra).Source
+          bewahra --version
+
+  installer-addresses:
+    name: Addresses inside the installers
+    runs-on: ubuntu-24.04
+    steps:
+      - name: List every address in the installers and release manifests
+        shell: bash
+        run: |
+          for tag in v0.1.0-rc.4 v0.1.0; do
+            for file in bewahra-installer.sh bewahra-installer.ps1 dist-manifest.json; do
+              curl --proto '=https' --tlsv1.2 -fsSL -o "$tag-$file" \
+                "https://github.com/bewahra/gate/releases/download/$tag/$file"
+              sha256sum "$tag-$file"
+            done
+          done
+
+          echo "::group::Every address, by file"
+          grep -oHE 'https://[A-Za-z0-9._~:/?#@!$&*+,;=%{}-]+' v0.1.0-* | sort -u
+          echo "::endgroup::"
+
+          grep -ohE 'https://[A-Za-z0-9._~:/?#@!$&*+,;=%{}-]+' v0.1.0-* | sort -u > addresses.txt
+          grep -E '^https://([a-z0-9.-]+\.)?(github\.com|githubusercontent\.com)(/|$)' addresses.txt > github-addresses.txt || true
+
+          echo "GitHub addresses under bewahra/gate:"
+          grep -E '^https://github\.com/bewahra/gate(/|$)' github-addresses.txt
+
+          echo "GitHub addresses elsewhere:"
+          grep -vE '^https://github\.com/bewahra/gate(/|$)' github-addresses.txt > elsewhere.txt || true
+          cat elsewhere.txt
+
+          # Known references that are not places to get Bewahra: links in the
+          # installers' comments, and the record of the packaging tool's own
+          # installer in the release manifest.
+          unexpected="$(grep -vE '^https://(github\.com$|gist\.github\.com/xen0n/|github\.com/astral-sh/uv/issues/|github\.com/boukendesho/curl-snap/issues/|github\.com/axodotdev/cargo-dist/releases/download/)' elsewhere.txt || true)"
+          if [ -n "$unexpected" ]; then
+            echo "Unexpected GitHub addresses:"
+            echo "$unexpected"
+            exit 1
+          fi
+
+  gate-action-rc:
+    name: Gate action at v0.1.0-rc.4
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Run Bewahra Gate
+        uses: bewahra/gate@v0.1.0-rc.4
+        with:
+          event-path: ${{ github.event_path }}
+          repository-path: ${{ github.workspace }}
+          gate-api-origin: ${{ vars.BEWAHRA_GATE_API_ORIGIN }}
+          oidc-audience: ${{ vars.BEWAHRA_GATE_OIDC_AUDIENCE || 'bewahra-gate' }}
+          git-fetch-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-api-origin: ${{ github.api_url }}
+          dashboard-origin: ${{ vars.BEWAHRA_DASHBOARD_ORIGIN }}
+          feedback-mode: optional
+
+  gate-action-release:
+    name: Gate action at v0.1.0
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Run Bewahra Gate
+        uses: bewahra/gate@v0.1.0
+        with:
+          event-path: ${{ github.event_path }}
+          repository-path: ${{ github.workspace }}
+          gate-api-origin: ${{ vars.BEWAHRA_GATE_API_ORIGIN }}
+          oidc-audience: ${{ vars.BEWAHRA_GATE_OIDC_AUDIENCE || 'bewahra-gate' }}
+          git-fetch-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-api-origin: ${{ github.api_url }}
+          dashboard-origin: ${{ vars.BEWAHRA_DASHBOARD_ORIGIN }}
+          feedback-mode: optional
+
+  gate-action-macos:
+    name: "Observation: Gate action at v0 on macOS"
+    if: github.event_name == 'push'
+    continue-on-error: true
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Run Bewahra Gate
+        uses: bewahra/gate@v0
+        with:
+          event-path: ${{ github.event_path }}
+          repository-path: ${{ github.workspace }}
+          gate-api-origin: ${{ vars.BEWAHRA_GATE_API_ORIGIN }}
+          oidc-audience: ${{ vars.BEWAHRA_GATE_OIDC_AUDIENCE || 'bewahra-gate' }}
+          git-fetch-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-api-origin: ${{ github.api_url }}
+          dashboard-origin: ${{ vars.BEWAHRA_DASHBOARD_ORIGIN }}
+          feedback-mode: optional
+
+  gate-action-windows:
+    name: "Observation: Gate action at v0 on Windows"
+    if: github.event_name == 'push'
+    continue-on-error: true
+    runs-on: windows-2022
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Run Bewahra Gate
+        uses: bewahra/gate@v0
+        with:
+          event-path: ${{ github.event_path }}
+          repository-path: ${{ github.workspace }}
+          gate-api-origin: ${{ vars.BEWAHRA_GATE_API_ORIGIN }}
+          oidc-audience: ${{ vars.BEWAHRA_GATE_OIDC_AUDIENCE || 'bewahra-gate' }}
+          git-fetch-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-api-origin: ${{ github.api_url }}
+          dashboard-origin: ${{ vars.BEWAHRA_DASHBOARD_ORIGIN }}
+          feedback-mode: optional
