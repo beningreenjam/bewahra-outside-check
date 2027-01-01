@@ -33,7 +33,8 @@ jobs:
 
       - name: Report whether unzip is present
         shell: bash
-        run: command -v unzip || echo "unzip: not found"
+        run: |
+          command -v unzip || echo "unzip is not on PATH"
 
       - name: Run the candidate Gate action
         uses: ./candidate-action
